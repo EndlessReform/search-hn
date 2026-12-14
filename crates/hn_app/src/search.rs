@@ -36,6 +36,7 @@ pub struct SearchQuery {
     pub freshness: u8,
     #[serde(default)]
     pub votes: u8,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
     pub min_score: Option<i64>,
     pub min_date: Option<String>,
     pub max_date: Option<String>,
@@ -64,6 +65,19 @@ impl SearchQuery {
 }
 fn first_page() -> usize {
     1
+}
+
+/// Treats blank HTML form values (`?min_score=`) as `None` instead of failing
+/// integer deserialization, so `<form method="get">` works without JavaScript.
+fn empty_string_as_none<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => value.parse::<i64>().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -603,6 +617,16 @@ mod tests {
         assert_eq!(query.votes, 25);
         assert!(query.tuning().valid());
     }
+    #[test]
+    fn query_accepts_blank_html_form_filter_fields() {
+        let uri = "/search?q=rust&sort=relevance&min_score=&min_date=&max_date=&domain=&exclude_domain="
+            .parse()
+            .unwrap();
+        let Query(query) = Query::<SearchQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.q, "rust");
+        assert!(query.filters().unwrap().is_empty());
+    }
+
     #[test]
     fn query_parses_comma_and_repeated_domain_filters() {
         let uri = "/api/search?q=rust&min_score=100&min_date=2024-01-01&domain=github.com,arxiv.org&domain=www.lwn.net&exclude_domain=medium.com&unknown_param=ignored"
