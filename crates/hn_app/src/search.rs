@@ -1,12 +1,11 @@
 //! Shared search service for HTML and JSON. Rankings are short-lived snapshots;
 //! each page rechecks live source eligibility before displaying story fields.
-use crate::{home_page_story_from_row, search_page, AppState, HomePageStoryRow};
-use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::Html,
-    Json,
+use crate::{
+    home_page_story_from_row, search_filters::AppliedFilters, search_page, AppState,
+    HomePageStoryRow,
 };
+use axum::{extract::State, http::StatusCode, response::Html, Json};
+use axum_extra::extract::Query;
 use diesel::{
     sql_query,
     sql_types::{Array, BigInt, Double, Nullable, Text},
@@ -37,6 +36,13 @@ pub struct SearchQuery {
     pub freshness: u8,
     #[serde(default)]
     pub votes: u8,
+    pub min_score: Option<i64>,
+    pub min_date: Option<String>,
+    pub max_date: Option<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+    #[serde(default)]
+    pub exclude_domain: Vec<String>,
 }
 impl SearchQuery {
     pub fn tuning(&self) -> crate::search_tuning::Tuning {
@@ -44,6 +50,16 @@ impl SearchQuery {
             freshness: self.freshness,
             votes: self.votes,
         }
+    }
+
+    pub fn filters(&self) -> Result<AppliedFilters, &'static str> {
+        AppliedFilters::from_raw(
+            self.min_score,
+            self.min_date.as_deref(),
+            self.max_date.as_deref(),
+            &self.domain,
+            &self.exclude_domain,
+        )
     }
 }
 fn first_page() -> usize {
@@ -72,6 +88,7 @@ impl Sort {
 struct Ranking {
     query: String,
     sort: Sort,
+    filters: AppliedFilters,
     ids: Vec<i64>,
     ranks: HashMap<i64, RankDetails>,
     mode: &'static str,
@@ -92,6 +109,7 @@ pub struct SearchResponse {
     pub page: usize,
     pub session: u64,
     pub tuning: crate::search_tuning::Tuning,
+    pub filters: AppliedFilters,
     pub retrieval_mode: &'static str,
     pub has_more: bool,
     pub results: Vec<crate::home_page::HomePageStory>,
@@ -116,7 +134,11 @@ pub async fn html(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SearchQuery>,
 ) -> (StatusCode, Html<String>) {
-    if query.q.trim().is_empty() {
+    let has_filters = query
+        .filters()
+        .map(|filters| !filters.is_empty())
+        .unwrap_or(true);
+    if query.q.trim().is_empty() && !has_filters {
         return (
             StatusCode::OK,
             Html(search_page::render(&query, None, None)),
@@ -150,14 +172,17 @@ pub async fn run(
     query: &SearchQuery,
 ) -> Result<SearchResponse, SearchError> {
     let text = query.q.trim();
-    if text.is_empty()
+    let filters = query
+        .filters()
+        .map_err(|msg| SearchError(StatusCode::BAD_REQUEST, msg))?;
+    if (text.is_empty() && filters.is_empty())
         || text.len() > 2048
         || !(1..=10).contains(&query.page)
         || !query.tuning().valid()
     {
         return Err(SearchError(
             StatusCode::BAD_REQUEST,
-            "Use a query of 1–2048 bytes, page 1–10, and boost values 0–100.",
+            "Use a query of 1–2048 bytes (or at least one filter), page 1–10, and boost values 0–100.",
         ));
     }
     let cached = {
@@ -173,7 +198,7 @@ pub async fn run(
             .and_then(|id| cache.entries.get(&id).cloned().map(|r| (id, r)))
     };
     let (session, mut ranking) = if let Some((id, ranking)) = cached {
-        if ranking.query != text || ranking.sort != query.sort {
+        if ranking.query != text || ranking.sort != query.sort || ranking.filters != filters {
             return Err(SearchError(
                 StatusCode::BAD_REQUEST,
                 "Search settings changed. Start a new search.",
@@ -187,7 +212,7 @@ pub async fn run(
                 "This search has expired. Search again to refresh the results.",
             ));
         }
-        let ranking = rank(state, text, query.sort).await?;
+        let ranking = rank(state, text, query.sort, filters.clone()).await?;
         let mut cache = state.search_cache.lock().map_err(|_| {
             SearchError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -214,7 +239,7 @@ pub async fn run(
             .tuning()
             .score(detail.rrf, detail.freshness, detail.popularity);
     }
-    if query.sort == Sort::Relevance {
+    if query.sort == Sort::Relevance && !ranking.ranks.is_empty() {
         ranking.ids.sort_by(|a, b| {
             ranking.ranks[b]
                 .tuned
@@ -249,11 +274,17 @@ pub async fn run(
         page: query.page,
         session,
         tuning: query.tuning(),
+        filters: ranking.filters,
         retrieval_mode: ranking.mode,
         has_more: ranking.ids.len() > offset + PAGE_SIZE,
         ranks: results
             .iter()
-            .map(|story| (story.id, ranking.ranks[&story.id].clone()))
+            .filter_map(|story| {
+                ranking
+                    .ranks
+                    .get(&story.id)
+                    .map(|detail| (story.id, detail.clone()))
+            })
             .collect(),
         results,
     })
@@ -272,7 +303,71 @@ struct Hit {
 
 /// Embedding HTTP runs before acquiring the ranking connection. A validated
 /// proxy failure yields an explicitly keyword-only snapshot for all its pages.
-async fn rank(state: &Arc<AppState>, query: &str, sort: Sort) -> Result<Ranking, SearchError> {
+///
+/// When `query` is empty (with at least one filter active), retrieval runs in
+/// `browse` mode without calling the embedding service and returns up to 200
+/// matching stories ordered by points or recency.
+///
+/// Filtered vector retrieval uses pgvector's `hnsw.iterative_scan = relaxed_order`
+/// with a materialized CTE and exact outer re-sort. Because PostgreSQL's planner
+/// underestimates `regexp_replace(lower(domain))` selectivity and can fall back
+/// to a slow sequential scan, `enable_seqscan` is disabled strictly for the HNSW
+/// query and immediately restored. If the iterative scan stops early on a rare
+/// filter (`< 100` hits due to `hnsw.max_scan_tuples`), we fall back to an exact
+/// cosine scan over the small filtered set.
+async fn rank(
+    state: &Arc<AppState>,
+    query: &str,
+    sort: Sort,
+    filters: AppliedFilters,
+) -> Result<Ranking, SearchError> {
+    if query.is_empty() {
+        let mut conn = state.pool.get().await.map_err(|_| {
+            SearchError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Database connection unavailable.",
+            )
+        })?;
+        let browse_filters = filters.clone();
+        let ids = conn
+            .transaction::<Vec<i64>, diesel::result::Error, _>(|conn| {
+                Box::pin(async move {
+                    sql_query("SET LOCAL statement_timeout = '15s'")
+                        .execute(conn)
+                        .await?;
+                    let where_clause = browse_filters.where_clause(1);
+                    let order = if sort == Sort::Date {
+                        "i.time DESC NULLS LAST, i.id DESC"
+                    } else {
+                        "i.score DESC NULLS LAST, i.id DESC"
+                    };
+                    let sql = format!(
+                        "SELECT i.id AS story_id \
+                         FROM public.story_search s \
+                         JOIN public.items i ON i.id = s.story_id \
+                         WHERE {where_clause} \
+                         ORDER BY {order} \
+                         LIMIT 200"
+                    );
+                    let hits = browse_filters
+                        .bind_to(sql_query(sql).into_boxed())
+                        .load::<Hit>(conn)
+                        .await?;
+                    Ok(hits.into_iter().map(|h| h.story_id).collect())
+                })
+            })
+            .await?;
+        return Ok(Ranking {
+            query: String::new(),
+            sort,
+            filters,
+            ids,
+            ranks: HashMap::new(),
+            mode: "browse",
+            created: Instant::now(),
+        });
+    }
+
     let vector = if let Some(endpoint) = &state.embedding_base_url {
         let recipe = {
             let mut conn = state.pool.get().await.map_err(|_| {
@@ -324,15 +419,76 @@ async fn rank(state: &Arc<AppState>, query: &str, sort: Sort) -> Result<Ranking,
     })?;
     let query = query.to_owned();
     let ranked_query = query.clone();
+    let tx_filters = filters.clone();
     let (ids, ranks) = conn.transaction::<(Vec<i64>, HashMap<i64, RankDetails>), diesel::result::Error, _>(|conn| Box::pin(async move {
         sql_query("SET LOCAL statement_timeout = '15s'").execute(conn).await?;
         sql_query("SET LOCAL hnsw.ef_search = 1000").execute(conn).await?;
+        let where_clause = tx_filters.where_clause(2);
         let dense = if let Some(vector) = &vector {
-            sql_query("WITH candidates AS MATERIALIZED (SELECT story_id,embedding <=> $1::halfvec(1024) AS distance FROM story_search WHERE embedding IS NOT NULL ORDER BY embedding <=> $1::halfvec(1024) LIMIT 100) SELECT c.story_id FROM candidates c JOIN items i ON i.id=c.story_id WHERE public.story_search_eligible(i) ORDER BY c.distance,c.story_id")
-                .bind::<Text, _>(vector).load::<Hit>(conn).await?
+            if tx_filters.is_empty() {
+                sql_query("WITH candidates AS MATERIALIZED (SELECT story_id,embedding <=> $1::halfvec(1024) AS distance FROM story_search WHERE embedding IS NOT NULL ORDER BY embedding <=> $1::halfvec(1024) LIMIT 100) SELECT c.story_id FROM candidates c JOIN items i ON i.id=c.story_id WHERE public.story_search_eligible(i) ORDER BY c.distance,c.story_id")
+                    .bind::<Text, _>(vector).load::<Hit>(conn).await?
+            } else {
+                sql_query("SET LOCAL hnsw.iterative_scan = relaxed_order").execute(conn).await?;
+                sql_query("SET LOCAL enable_seqscan = off").execute(conn).await?;
+                let ann_sql = format!(
+                    "WITH candidates AS MATERIALIZED (\
+                        SELECT s.story_id, s.embedding <=> $1::halfvec(1024) AS distance \
+                        FROM public.story_search s \
+                        JOIN public.items i ON i.id = s.story_id \
+                        WHERE s.embedding IS NOT NULL AND {where_clause} \
+                        ORDER BY s.embedding <=> $1::halfvec(1024) \
+                        LIMIT 100\
+                    ) \
+                    SELECT story_id FROM candidates ORDER BY distance, story_id"
+                );
+                let ann_hits = tx_filters
+                    .bind_to(sql_query(ann_sql).into_boxed().bind::<Text, _>(vector))
+                    .load::<Hit>(conn)
+                    .await?;
+                sql_query("SET LOCAL enable_seqscan = on").execute(conn).await?;
+
+                if ann_hits.len() < 100 {
+                    tracing::debug!(
+                        ann_hits = ann_hits.len(),
+                        "filtered HNSW returned fewer than 100 hits; running exact cosine fallback"
+                    );
+                    let exact_sql = format!(
+                        "WITH eligible AS MATERIALIZED (\
+                            SELECT s.story_id, s.embedding \
+                            FROM public.story_search s \
+                            JOIN public.items i ON i.id = s.story_id \
+                            WHERE s.embedding IS NOT NULL AND {where_clause}\
+                        ) \
+                        SELECT story_id \
+                        FROM eligible \
+                        ORDER BY embedding <=> $1::halfvec(1024), story_id \
+                        LIMIT 100"
+                    );
+                    tx_filters
+                        .bind_to(sql_query(exact_sql).into_boxed().bind::<Text, _>(vector))
+                        .load::<Hit>(conn)
+                        .await?
+                } else {
+                    ann_hits
+                }
+            }
         } else { Vec::new() };
-        let lexical = sql_query("WITH candidates AS MATERIALIZED (SELECT s.story_id,s.title <@> to_bm25query($1,'story_search_title_bm25') AS distance FROM story_search s JOIN items i ON i.id=s.story_id WHERE public.story_search_eligible(i) ORDER BY s.title <@> to_bm25query($1,'story_search_title_bm25') LIMIT 100) SELECT story_id FROM candidates WHERE distance < 0 ORDER BY distance,story_id")
-            .bind::<Text, _>(ranked_query).load::<Hit>(conn).await?;
+        let lexical_sql = format!(
+            "WITH candidates AS MATERIALIZED (\
+                SELECT s.story_id, s.title <@> to_bm25query($1, 'story_search_title_bm25') AS distance \
+                FROM public.story_search s \
+                JOIN public.items i ON i.id = s.story_id \
+                WHERE {where_clause} \
+                ORDER BY s.title <@> to_bm25query($1, 'story_search_title_bm25') \
+                LIMIT 100\
+            ) \
+            SELECT story_id FROM candidates WHERE distance < 0 ORDER BY distance, story_id"
+        );
+        let lexical = tx_filters
+            .bind_to(sql_query(lexical_sql).into_boxed().bind::<Text, _>(&ranked_query))
+            .load::<Hit>(conn)
+            .await?;
         let (ids, mut ranks) = fuse(&dense.iter().map(|h| h.story_id).collect::<Vec<_>>(), &lexical.iter().map(|h| h.story_id).collect::<Vec<_>>());
         // Score only the bounded fused candidate set, including BM25-only hits.
         // This is cosine similarity (1 - distance), not a rank-derived estimate.
@@ -361,6 +517,7 @@ async fn rank(state: &Arc<AppState>, query: &str, sort: Sort) -> Result<Ranking,
     Ok(Ranking {
         query,
         sort,
+        filters,
         ids,
         ranks,
         mode,
@@ -446,6 +603,19 @@ mod tests {
         assert_eq!(query.votes, 25);
         assert!(query.tuning().valid());
     }
+    #[test]
+    fn query_parses_comma_and_repeated_domain_filters() {
+        let uri = "/api/search?q=rust&min_score=100&min_date=2024-01-01&domain=github.com,arxiv.org&domain=www.lwn.net&exclude_domain=medium.com&unknown_param=ignored"
+            .parse()
+            .unwrap();
+        let Query(query) = Query::<SearchQuery>::try_from_uri(&uri).unwrap();
+        let filters = query.filters().unwrap();
+        assert_eq!(filters.min_score, Some(100));
+        assert_eq!(filters.min_date.as_deref(), Some("2024-01-01"));
+        assert_eq!(filters.domain, vec!["arxiv.org", "github.com", "lwn.net"]);
+        assert_eq!(filters.exclude_domain, vec!["medium.com"]);
+    }
+
     #[test]
     fn fusion_respects_weights_and_deduplicates() {
         let (ids, ranks) = fuse(&[2, 1], &[1, 3]);

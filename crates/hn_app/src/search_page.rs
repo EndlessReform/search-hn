@@ -54,10 +54,10 @@ pub fn render(query: &SearchQuery, result: Option<&SearchResponse>, error: Optio
         )
         .unwrap();
     } else if let Some(result) = result {
-        let mode = if result.retrieval_mode == "hybrid" {
-            "Related stories"
-        } else {
-            "Keyword matches"
+        let mode = match result.retrieval_mode {
+            "hybrid" => "Related stories",
+            "browse" => "Matching stories",
+            _ => "Keyword matches",
         };
         if result.retrieval_mode == "keyword-only" {
             content.push_str("<p class=\"search-notice\">Semantic search is unavailable. Showing title keyword matches for this search.</p>");
@@ -71,11 +71,12 @@ pub fn render(query: &SearchQuery, result: Option<&SearchResponse>, error: Optio
         } else {
             content.push_str("<div class=\"story-list\">");
             for (index, story) in result.results.iter().enumerate() {
+                let rank_label = result.ranks.get(&story.id).map(|rank| rank.inline_label());
                 render_story_row(
                     story,
                     (result.page - 1) * 20 + index + 1,
                     unix_now_seconds(),
-                    Some(&result.ranks[&story.id].inline_label()),
+                    rank_label.as_deref(),
                     &mut content,
                 );
             }

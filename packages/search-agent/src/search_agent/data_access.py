@@ -194,7 +194,7 @@ class HNStorySearchRepository:
     ) -> list[StorySearchHit]:
         """Search stories by full-text query and/or ranking filters.
 
-        Filters mirror the ``make_query.py`` CLI to keep parity across
+        Filters mirror the Search HN API query parameters to keep parity across
         interfaces.  All filters are optional and additive (AND):
 
         - ``min_score``: exclude stories below this score.

@@ -3,6 +3,7 @@ mod home_page;
 mod item_page;
 mod page_shell;
 mod search;
+mod search_filters;
 mod search_page;
 mod search_tuning;
 
